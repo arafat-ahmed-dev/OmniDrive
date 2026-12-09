@@ -7,6 +7,31 @@ import { parseStringify } from "@/lib/utils";
 import { cookies } from "next/headers";
 import { avatarPlaceholderUrl } from "@/constants";
 import { redirect } from "next/navigation";
+import { z } from "zod";
+
+const emailSchema = z.string().trim().email().min(5).max(80);
+const fullNameSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(40)
+  .regex(/^[a-zA-Z\s]+$/);
+
+const updateUserSchema = z.object({
+  fullName: fullNameSchema.optional(),
+  avatar: z
+    .string()
+    .trim()
+    .url()
+    .refine((val) => val.startsWith("https://"), {
+      message: "Avatar URL must use HTTPS",
+    })
+    .optional(),
+  location: z.string().trim().max(100).optional(),
+  city: z.string().trim().max(100).optional(),
+  phoneNumber: z.coerce.number().int().positive().optional(),
+  sex: z.enum(["male", "female"]).optional(),
+});
 
 const getUserByEmail = async ({
   email,
@@ -35,14 +60,15 @@ const getUserByEmail = async ({
 };
 
 const handleError = (error: unknown, message: string) => {
-  console.log(error, message);
+  console.error(message, error instanceof Error ? error.message : error);
   throw error;
 };
 
 export const sendEmailOTP = async (email: string) => {
+  const validEmail = emailSchema.parse(email);
   const { account } = await createAdminClient();
   try {
-    const session = await account.createEmailToken(ID.unique(), email);
+    const session = await account.createEmailToken(ID.unique(), validEmail);
     return session.userId;
   } catch (e) {
     handleError(e, "Error creating email token");
@@ -57,26 +83,33 @@ export const createAccount = async ({
   fullName: string;
   email: string;
 }) => {
-  const existingUser = await getUserByEmail({ email });
+  const validFullName = fullNameSchema.parse(fullName);
+  const validEmail = emailSchema.parse(email);
 
-  const accountId = await sendEmailOTP(email);
+  const existingUser = await getUserByEmail({ email: validEmail });
+  if (existingUser) {
+    return parseStringify({
+      accountId: null,
+      error: "Unable to create account with this email.",
+    });
+  }
+
+  const accountId = await sendEmailOTP(validEmail);
   if (!accountId) throw new Error("Failed to send an OTP");
 
-  if (!existingUser) {
-    const { databases } = await createAdminClient();
+  const { databases } = await createAdminClient();
 
-    await databases.createDocument(
-      appwriteConfig.databaseId,
-      appwriteConfig.usersCollectionId,
-      ID.unique(),
-      {
-        fullName,
-        email,
-        avatar: avatarPlaceholderUrl,
-        accountId,
-      },
-    );
-  }
+  await databases.createDocument(
+    appwriteConfig.databaseId,
+    appwriteConfig.usersCollectionId,
+    ID.unique(),
+    {
+      fullName: validFullName,
+      email: validEmail,
+      avatar: avatarPlaceholderUrl,
+      accountId,
+    },
+  );
 
   return parseStringify({ accountId });
 };
@@ -89,8 +122,11 @@ export const verifySecret = async ({
   password: string;
 }) => {
   try {
+    const validAccountId = z.string().trim().min(1).max(64).parse(accountId);
+    const validPassword = z.string().trim().min(6).max(16).parse(password);
+
     const { account } = await createAdminClient();
-    const session = await account.createSession(accountId, password);
+    const session = await account.createSession(validAccountId, validPassword);
     (await cookies()).set("appwrite-session", session.secret, {
       path: "/",
       httpOnly: true,
@@ -138,22 +174,21 @@ export const signOutUser = async () => {
 
 export const signInUser = async ({ email }: { email: string }) => {
   try {
-    const existingUser = await getUserByEmail({ email });
-    console.log(existingUser);
+    const validEmail = emailSchema.parse(email);
+    const existingUser = await getUserByEmail({ email: validEmail });
     // User exists, send OTP
     if (existingUser) {
-      await sendEmailOTP(email);
+      await sendEmailOTP(validEmail);
       return parseStringify({ accountId: existingUser.accountId });
     }
 
-    return parseStringify({ accountId: null, error: "User not found" });
+    return parseStringify({ accountId: null, error: "Invalid credentials" });
   } catch (error) {
     handleError(error, "Failed to sign in user");
   }
 };
 
 export const updateUserDocument = async ({
-  accountId,
   fullName,
   avatar,
   location,
@@ -161,7 +196,7 @@ export const updateUserDocument = async ({
   phoneNumber,
   sex,
 }: {
-  accountId: string;
+  accountId?: string;
   fullName?: string;
   avatar?: string;
   location?: string;
@@ -170,15 +205,22 @@ export const updateUserDocument = async ({
   sex?: "male" | "female";
 }) => {
   try {
-    if (!accountId) {
-      throw new Error("accountId is missing"); // Validate input early
-    }
-    const { databases } = await createSessionClient(); // Use session client for authenticated updates
+    const { account, databases } = await createSessionClient();
+    const currentAccount = await account.get();
+
+    const parsed = updateUserSchema.parse({
+      fullName: fullName || undefined,
+      avatar: avatar || undefined,
+      location: location || undefined,
+      city: city || undefined,
+      phoneNumber: phoneNumber || undefined,
+      sex: sex || undefined,
+    });
 
     const user = await databases.listDocuments(
       appwriteConfig.databaseId,
       appwriteConfig.usersCollectionId,
-      [Query.equal("accountId", accountId || "")],
+      [Query.equal("accountId", currentAccount.$id)],
     );
 
     if (user.total <= 0) {
@@ -188,32 +230,25 @@ export const updateUserDocument = async ({
     const userId = user.documents[0].$id;
 
     // Create data object for update. Only include fields that are being updated.
-    const data: {
-      fullName?: string;
-      avatar?: string;
-      location?: string; // Fixed typo here
-      city?: string;
-      phoneNumber?: number;
-      sex?: "male" | "female";
-    } = {};
+    const data: z.infer<typeof updateUserSchema> = {};
 
-    if (fullName !== undefined) {
-      data.fullName = fullName;
+    if (parsed.fullName !== undefined) {
+      data.fullName = parsed.fullName;
     }
-    if (avatar !== undefined) {
-      data.avatar = avatar;
+    if (parsed.avatar !== undefined) {
+      data.avatar = parsed.avatar;
     }
-    if (location !== undefined) {
-      data.location = location;
+    if (parsed.location !== undefined) {
+      data.location = parsed.location;
     }
-    if (city !== undefined) {
-      data.city = city;
+    if (parsed.city !== undefined) {
+      data.city = parsed.city;
     }
-    if (phoneNumber !== undefined) {
-      data.phoneNumber = parseInt(String(phoneNumber));
+    if (parsed.phoneNumber !== undefined) {
+      data.phoneNumber = parsed.phoneNumber;
     }
-    if (sex !== undefined) {
-      data.sex = sex;
+    if (parsed.sex !== undefined) {
+      data.sex = parsed.sex;
     }
 
     // Update the document
@@ -226,7 +261,7 @@ export const updateUserDocument = async ({
 
     return parseStringify(updatedUser);
   } catch (error) {
-    console.error("Error updating user:", error); // Log the error for debugging
-    throw error; // Re-throw the error to be handled by the caller
+    console.error("Error updating user:", error instanceof Error ? error.message : error);
+    throw error;
   }
 };
