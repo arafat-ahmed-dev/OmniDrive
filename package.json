@@ -3,6 +3,9 @@
   "description": "One drive to rule them all. Access your files anytime, anywhere, on any device.",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build",
@@ -26,7 +29,7 @@
     "input-otp": "^1.4.2",
     "lucide-react": "^0.475.0",
     "next": "15.5.29",
-    "node-appwrite": "^15.0.0",
+    "node-appwrite": "^31.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-dropzone": "^14.3.5",
